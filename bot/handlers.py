@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -12,7 +13,7 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.methods import SendRichMessage
-from aiogram.types import InputRichMessage, Message
+from aiogram.types import BufferedInputFile, InputRichMessage, Message
 
 from .access import AccessManager
 from .config import Config
@@ -52,6 +53,44 @@ def split_text(text: str, limit: int) -> list[str]:
         chunks.append(remaining)
     return [c for c in chunks if c]
 
+
+# Блок файла в ответе модели: ```file:имя.расширение\n<содержимое>\n```
+# (закрывающие ``` могут не быть, если ответ оборвался на стриминге)
+_FILE_BLOCK_RE = re.compile(
+    r"```file:([^\s`\n]+)[ \t]*\n([\s\S]*?)(?:```|(?=\Z))"
+)
+# При стриминге открывающую строку показываем как «📎 имя» —
+# сырые ``` не мелькают в заглушке
+_STREAM_FILE_OPEN_RE = re.compile(r"```file:([^\s`\n]+)[ \t]*\n")
+
+
+def extract_file_blocks(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Разделить ответ модели на текст и файлы.
+
+    Возвращает (текст без блоков файлов, [(имя, содержимое), ...]).
+    """
+    files: list[tuple[str, str]] = []
+
+    def _repl(m: re.Match) -> str:
+        files.append((m.group(1), m.group(2).rstrip("\n")))
+        return "\n"
+
+    result = _FILE_BLOCK_RE.sub(_repl, text)
+    return result.strip(), files
+
+
+# Системная инструкция: как модель должна отдавать файлы
+_FILE_PROTOCOL_NOTE = (
+    "Если пользователь просит создать файл (CSV, JSON, TXT, MD, код и т.п.), "
+    "упакуй полное содержимое файла в отдельный блок строго такого вида:\n"
+    "```file:имя_файла.расширение\n"
+    "<содержимое файла>\n"
+    "```\n"
+    "Бот отправит такие блоки пользователю отдельными документами. "
+    "Не дублируй содержимое файла в тексте ответа — вместо этого кратко "
+    "опиши, что в файле. Имя файла без пробелов и путей, "
+    "только расширение из поддерживаемых форматов."
+)
 
 _TEXT_ENCODINGS = ("utf-8", "utf-8-sig", "cp1251", "cp866")
 
@@ -291,7 +330,9 @@ def create_router(
             "/status — состояние диалога и модели\n"
             "/id — ваш id\n\n"
             "Можно присылать файлы: текстовые документы читаю и передаю модели,\n"
-            f"изображения распознаю. Лимит файла — {config.max_file_size_mb} МБ.\n\n"
+            f"изображения распознаю. Лимит файла — {config.max_file_size_mb} МБ.\n"
+            "Могу и сам отправить файл документом: попроси, например, "
+            "«сделай CSV-таблицу…».\n\n"
             "В группах: добавь меня в чат и пиши "
             f"@{bot_username or 'имя бота'} вопрос — или ответь на моё сообщение.\n\n"
             f"История диалога хранится {config.session_ttl_minutes} мин "
@@ -309,6 +350,8 @@ def create_router(
             "• Excel (.xlsx, .xlsm) — прочитаю листы и ячейки\n"
             "• изображение — распознаю и опишу\n"
             "Файл можно прислать с подписью — это будет твой запрос.\n\n"
+            "Могу отправить ответ файлом: попроси «сделай CSV/JSON/код…» — "
+            "придёт готовый документ.\n\n"
             "В группах я отвечаю только на явный вызов: "
             f"@{bot_username or 'имя бота'} или ответом на моё сообщение.\n\n"
             "Команды:\n"
@@ -710,6 +753,9 @@ def create_router(
             identity = _identity_system_message(message)
             if identity is not None:
                 request_messages.insert(0, identity)
+            request_messages.insert(
+                0, {"role": "system", "content": _FILE_PROTOCOL_NOTE}
+            )
 
             accumulated = ""
             last_edit = time.monotonic()
@@ -724,8 +770,11 @@ def create_router(
                     ):
                         last_edit = now
                         try:
+                            preview = _STREAM_FILE_OPEN_RE.sub(
+                                r"📎 \1\n", accumulated
+                            )
                             await placeholder.edit_text(
-                                accumulated[:4096], parse_mode=None
+                                preview[:4096], parse_mode=None
                             )
                         except Exception:
                             pass  # не критично: пропустим обновление
@@ -739,9 +788,12 @@ def create_router(
                 raise
 
             answer = accumulated.strip()
-            if not answer:
+            answer, _file_blocks = extract_file_blocks(answer)
+            if not answer and not _file_blocks:
                 raise StrataError("Модель вернула пустой ответ")
-            await sessions.add_message(chat_id, "assistant", answer)
+            # В историю — полный ответ (включая блоки файлов):
+            # в следующем запросе модель видит, что именно она сгенерировала.
+            await sessions.add_message(chat_id, "assistant", accumulated.strip())
         except StrataUnavailable:
             logger.warning("Strata unavailable for chat %s", chat_id)
             await _safe_answer(message, placeholder, "🔌 Модель Strata сейчас недоступна.")
@@ -754,10 +806,31 @@ def create_router(
             await _safe_answer(message, placeholder, "😔 Произошла внутренняя ошибка, смотрите логи.")
             return
 
+        # Блоки ```file: → документы. Если отправить не удалось —
+        # блок возвращается в текст и отрисуется как код.
+        leftover = ""
+        for name, content in _file_blocks:
+            if await _send_file_document(message, name, content):
+                continue
+            logger.warning("Falling back to code block for %r", name)
+            leftover += f"\n\n```file:{name}\n{content}\n```"
+        answer_text = (answer + leftover).strip()
+
+        if not answer_text:
+            # Только файлы — заглушку заменяем коротким подтверждением
+            if placeholder is not None:
+                try:
+                    await placeholder.edit_text(
+                        "✅ Файл отправлен выше.", parse_mode=None
+                    )
+                except Exception:
+                    pass
+            return
+
         # Финальный ответ.
         # 1) Rich Messages (markdown модели уходит как есть — таблицы и т.п.)
         # 2) fallback: Telegram HTML, потом plain text.
-        chunks = split_text(answer, 4096)
+        chunks = split_text(answer_text, 4096)
 
         # 1) Пробуем Rich Messages для всех кусков (all-or-nothing на ответ;
         # при частичном успехе остаток уходит обычным путём).
@@ -789,6 +862,29 @@ def create_router(
                 except Exception:
                     pass
                 break
+
+    async def _send_file_document(
+        message: Message, name: str, content: str
+    ) -> bool:
+        """Отправить содержимое ```file: блока как документ. False — не вышло."""
+        # Имя файла: без путей, без «..», осмысленная длина
+        safe_name = os.path.basename(name.replace("\\", "/")).strip()
+        safe_name = os.path.normpath(safe_name).replace("..", "_") or "file"
+        if len(safe_name) > 128:
+            stem, dot, ext = safe_name.rpartition(".")
+            safe_name = (stem[:120] + dot + ext[:7]) if dot else safe_name[:128]
+        try:
+            await message.answer_document(
+                BufferedInputFile(content.encode("utf-8"), filename=safe_name)
+            )
+            logger.info("Sent generated file %s (%d bytes)", safe_name, len(content))
+            return True
+        except TelegramAPIError as exc:
+            logger.warning("Failed to send document %s: %s", safe_name, exc)
+            return False
+        except Exception:
+            logger.exception("Unexpected error sending document %s", safe_name)
+            return False
 
     async def _send_rich(message: Message, markdown: str) -> bool:
         """Отправить кусок ответа через Rich Messages. False — не вышло."""
