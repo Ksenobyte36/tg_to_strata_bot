@@ -1,0 +1,26 @@
+# Секреты
+.env
+
+# Реальные списки доступа (содержат id пользователей)
+data/users.json
+
+# Виртуальное окружение
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Логи
+*.log
+
+# IDE
+.idea/
+.vscode/
+
+# ОС
+Thumbs.db
+.DS_Store

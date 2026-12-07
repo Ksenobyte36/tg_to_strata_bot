@@ -1,0 +1,677 @@
+"""Обработчики команд и сообщений."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import re
+import time
+from typing import Any
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandStart, CommandObject
+from aiogram.methods import SendRichMessage
+from aiogram.types import InputRichMessage, Message
+
+from .access import AccessManager
+from .config import Config
+from .formatting import to_telegram_html
+from .sessions import SessionManager
+from .strata_client import StrataClient, StrataError, StrataUnavailable
+
+logger = logging.getLogger(__name__)
+
+
+def split_text(text: str, limit: int) -> list[str]:
+    """Разбить текст на куски <= limit символов, по границам абзацев/строк."""
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n\n", 0, limit)
+        if cut == -1:
+            cut = remaining.rfind("\n", 0, limit)
+        if cut == -1:
+            cut = limit
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return [c for c in chunks if c]
+
+
+_TEXT_ENCODINGS = ("utf-8", "utf-8-sig", "cp1251", "cp866")
+
+
+def _extract_pdf_text(data: bytes) -> str | None:
+    """Текст из PDF (pypdf). None — если файл не читается."""
+    import io
+
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            return None
+        parts = []
+        for page in reader.pages:
+            try:
+                parts.append(page.extract_text() or "")
+            except Exception:
+                # одна сломанная страница не топит весь документ
+                continue
+        return "\n\n".join(p for p in parts if p.strip())
+    except (PdfReadError, OSError, ValueError):
+        logger.exception("PDF extraction failed")
+        return None
+
+
+def _extract_docx_text(data: bytes) -> str | None:
+    """Текст из DOCX (python-docx): абзацы + таблицы. None — если не читается."""
+    import io
+
+    try:
+        from docx import Document
+    except ImportError:
+        logger.error("python-docx не установлен")
+        return None
+
+    try:
+        doc = Document(io.BytesIO(data))
+    except Exception:
+        logger.exception("DOCX extraction failed")
+        return None
+
+    parts = [p.text for p in doc.paragraphs if p.text.strip()]
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    return "\n".join(parts)
+
+
+async def _download_with_retry(bot, file_id: str, attempts: int = 2) -> bytes | None:
+    """Скачать файл из Telegram по file_id.
+
+    ВАЖНО: в актуальном aiogram download_file() принимает file_path
+    из объекта File, а не file_id — сначала обязателен get_file().
+    При 404 повторяем со свежим get_file() (путь мог «протухнуть»).
+    """
+    from aiogram.exceptions import TelegramNotFound
+
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            tg_file = await bot.get_file(file_id)
+            buf = await bot.download_file(tg_file.file_path)
+            return buf.read()
+        except TelegramNotFound as exc:
+            last_exc = exc
+            logger.warning(
+                "File 404 (attempt %s/%s), file_id=%s…",
+                attempt + 1, attempts, file_id[:24],
+            )
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.5)
+        except Exception:
+            logger.exception("File download failed, file_id=%s…", file_id[:24])
+            return None
+    logger.error("File download failed after %s attempts: %s", attempts, last_exc)
+    return None
+
+
+def _decode_text(data: bytes) -> str | None:
+    """Попробовать прочитать байты как текст.
+
+    None — если ни одна кодировка не подошла или контент выглядит бинарным
+    (много управляющих символов).
+    """
+    if not data:
+        return ""
+    text: str | None = None
+    for enc in _TEXT_ENCODINGS:
+        try:
+            text = data.decode(enc)
+            break
+        except (UnicodeDecodeError, LookupError):
+            continue
+    if text is None:
+        return None
+    text = text.lstrip("\ufeff")  # BOM, если декодировали через plain utf-8
+
+    head = text[:4096]
+    ctrl = sum(
+        1 for ch in head if ord(ch) < 32 and ch not in "\n\r\t\f\v"
+    )
+    if head and ctrl / len(head) > 0.02:
+        return None  # похоже на бинарный мусор
+    # NUL где-либо — точно не текст
+    if "\x00" in text:
+        return None
+    return text
+
+
+def create_router(
+    config: Config,
+    sessions: SessionManager,
+    client: StrataClient,
+    access: AccessManager,
+    bot_username: str = "",
+    bot_id: int = 0,
+) -> Router:
+    router = Router()
+    # Активные генерации по chat_id — для отмены при новом сообщении
+    active_generations: dict[int, asyncio.Task] = {}
+
+    # Упоминание @botname (без учёта регистра, с границей слова)
+    _mention_re = (
+        re.compile(rf"@{re.escape(bot_username)}\b", re.IGNORECASE)
+        if bot_username
+        else None
+    )
+
+    def _is_private(message: Message) -> bool:
+        return message.chat.type == "private"
+
+    def _explicit_call(message: Message) -> bool:
+        """Явный вызов бота: упоминание @botname или ответ на его сообщение."""
+        if _mention_re is not None:
+            text = message.text or message.caption or ""
+            if _mention_re.search(text):
+                return True
+        reply = message.reply_to_message
+        if (
+            bot_id
+            and reply is not None
+            and reply.from_user is not None
+            and reply.from_user.id == bot_id
+        ):
+            return True
+        return False
+
+    def _strip_mention(text: str) -> str:
+        """Убрать упоминания @botname из текста запроса."""
+        if _mention_re is None:
+            return text
+        return _mention_re.sub("", text).strip()
+
+    # Доступ: сообщения от неразрешённых пользователей молча игнорируются.
+    # Плюс: молча игнорируются устаревшие сообщения (например, накопившиеся,
+    # пока бот был выключен, — Telegram доставляет их при старте).
+    @router.message.outer_middleware()
+    async def access_guard(handler, message, data):
+        # aiogram отдаёт message.date как datetime (в сырых апдейтах — int)
+        raw_date = message.date
+        msg_ts = (
+            raw_date.timestamp()
+            if hasattr(raw_date, "timestamp")
+            else float(raw_date or 0)
+        )
+        max_age = config.max_message_age_seconds
+        age = time.time() - msg_ts
+        if max_age > 0 and age > max_age:
+            logger.info(
+                "Ignored stale message from chat %s (age %.0f s > %d s)",
+                message.chat.id, age, max_age,
+            )
+            return
+        if message.from_user is None or not access.is_allowed(message.from_user.id):
+            logger.debug(
+                "Ignored message from unauthorized user %s",
+                getattr(message.from_user, "id", "?"),
+            )
+            return
+        return await handler(message, data)
+
+    @router.message(CommandStart())
+    async def cmd_start(message: Message) -> None:
+        await message.answer(
+            "Привет! Я бот-посредник к локальной языковой модели Strata.\n\n"
+            "Просто напиши сообщение — я передам его модели и верну ответ.\n\n"
+            "Команды:\n"
+            "/help — справка\n"
+            "/clear — сбросить историю диалога\n"
+            "/status — состояние диалога и модели\n"
+            "/id — ваш id\n\n"
+            "Можно присылать файлы: текстовые документы читаю и передаю модели,\n"
+            f"изображения распознаю. Лимит файла — {config.max_file_size_mb} МБ.\n\n"
+            "В группах: добавь меня в чат и пиши "
+            f"@{bot_username or 'имя бота'} вопрос — или ответь на моё сообщение.\n\n"
+            f"История диалога хранится {config.session_ttl_minutes} мин "
+            "без activity и сбрасывается командой /clear."
+        )
+
+    @router.message(Command("help"))
+    async def cmd_help(message: Message) -> None:
+        await message.answer(
+            "Отправь сообщение — оно уйдёт в локальную модель Strata, "
+            "ответ придёт сюда.\n\n"
+            "Можно прикрепить файл:\n"
+            "• текст (.txt, .md, .csv, код…) — сделаю то, что попросишь\n"
+            "• PDF и DOCX — прочитаю содержимое\n"
+            "• изображение — распознаю и опишу\n"
+            "Файл можно прислать с подписью — это будет твой запрос.\n\n"
+            "В группах я отвечаю только на явный вызов: "
+            f"@{bot_username or 'имя бота'} или ответом на моё сообщение.\n\n"
+            "Команды:\n"
+            "/clear — очистить историю диалога\n"
+            "/status — модель, размер истории, активные диалоги\n"
+            "/id — ваш id\n"
+            "/add_user &lt;id&gt; — дать доступ (только админ)\n"
+            "/rem_user &lt;id&gt; — забрать доступ (только админ)\n"
+            "/users — список доступов (только админ)\n\n"
+            "Новое сообщение во время генерации отменяет предыдущий ответ."
+        )
+
+    @router.message(Command("clear"))
+    async def cmd_clear(message: Message) -> None:
+        existed = await sessions.reset(message.chat.id)
+        await message.answer(
+            "История диалога сброшена." if existed else "История диалога пуста."
+        )
+
+    @router.message(Command("status"))
+    async def cmd_status(message: Message) -> None:
+        api_ok = await client.ping()
+        api_status = "✅ доступна" if api_ok else "❌ недоступна"
+        await message.answer(
+            f"Модель: <code>{config.strata_model}</code>\n"
+            f"API: <code>{config.strata_api_url}</code> — {api_status}\n"
+            f"Сообщений в истории этого чата: {sessions.history_size(message.chat.id)}\n"
+            f"Активных диалогов: {sessions.active_count}"
+        )
+
+    # --- админ-команды ------------------------------------------------------
+
+    @router.message(Command("id"))
+    async def cmd_id(message: Message) -> None:
+        assert message.from_user is not None
+        role = "админ" if access.is_admin(message.from_user.id) else "пользователь"
+        await message.answer(f"Ваш id: <code>{message.from_user.id}</code> ({role})")
+
+    @router.message(Command("add_user"))
+    async def cmd_add_user(message: Message, command: CommandObject) -> None:
+        assert message.from_user is not None
+        if not access.is_admin(message.from_user.id):
+            return  # неадминам не отвечаем даже об отказе
+        try:
+            user_id = int((command.args or "").strip())
+        except ValueError:
+            await message.answer("Использование: /add_user &lt;id&gt;")
+            return
+        await message.answer(access.add_user(user_id))
+
+    @router.message(Command("rem_user"))
+    async def cmd_rem_user(message: Message, command: CommandObject) -> None:
+        assert message.from_user is not None
+        if not access.is_admin(message.from_user.id):
+            return
+        try:
+            user_id = int((command.args or "").strip())
+        except ValueError:
+            await message.answer("Использование: /rem_user &lt;id&gt;")
+            return
+        await message.answer(access.remove_user(user_id))
+
+    @router.message(Command("users"))
+    async def cmd_users(message: Message) -> None:
+        assert message.from_user is not None
+        if not access.is_admin(message.from_user.id):
+            return
+        await message.answer(access.describe())
+
+    # --- диалог с моделью ------------------------------------------------------
+
+    @router.message(F.text)
+    async def handle_text(message: Message) -> None:
+        # В группах отвечаем только на явный вызов: @botname или ответ боту
+        if not _is_private(message):
+            if not _explicit_call(message):
+                return
+        text = _strip_mention(message.text or "")
+        if not text.strip():
+            await message.answer(
+                f"Напишите вопрос после упоминания, например: "
+                f"@{bot_username} привет!"
+            )
+            return
+        await _run_dialog(message, text)
+
+    @router.message(F.document | F.photo)
+    async def handle_file(message: Message) -> None:
+        if not _is_private(message) and not _explicit_call(message):
+            return
+        info = _file_info(message)
+        if info is None:
+            return
+        file_id, size, mime, name, caption = info
+        caption = _strip_mention(caption)
+        logger.info(
+            "File received: name=%r size=%s mime=%r",
+            name, size, mime,
+        )
+
+        limit = config.max_file_size_mb * 1024 * 1024
+        if size and size > limit:
+            await message.answer(
+                f"⚠️ Файл слишком большой: {size / 1024 / 1024:.1f} МБ. "
+                f"Максимум — {config.max_file_size_mb} МБ "
+                "(больше Telegram ботам не отдаёт)."
+            )
+            return
+
+        data = await _download_with_retry(message.bot, file_id)
+        if data is None:
+            await message.answer(
+                "😔 Не удалось скачать файл из Telegram. "
+                "Если файл большой (> 20 МБ) — Telegram не отдаёт его ботам; "
+                "попробуйте разбить файл на части или прислать поменьше."
+            )
+            return
+
+        content, error = _build_file_content(data, mime, name, caption)
+        if error is not None:
+            await message.answer(error)
+            return
+        await _run_dialog(message, content)
+
+    @router.message()
+    async def handle_unsupported(message: Message) -> None:
+        if not _is_private(message) and not _explicit_call(message):
+            return
+        await message.answer(
+            "Этот тип сообщений я пока не понимаю. "
+            "Пришлите текст или файл (документ / изображение)."
+        )
+
+    def _file_info(
+        message: Message,
+    ) -> tuple[str, int | None, str, str, str] | None:
+        """(file_id, size, mime, name, caption) из документа или фото."""
+        if message.photo:
+            photo = message.photo[-1]  # максимальное разрешение
+            return (
+                photo.file_id,
+                photo.file_size,
+                "image/jpeg",
+                f"photo_{photo.file_unique_id}.jpg",
+                message.caption or "",
+            )
+        if message.document:
+            doc = message.document
+            return (
+                doc.file_id,
+                doc.file_size,
+                doc.mime_type or "application/octet-stream",
+                doc.file_name or "file",
+                message.caption or "",
+            )
+        return None
+
+    def _build_file_content(
+        data: bytes, mime: str, name: str, caption: str
+    ) -> tuple[Any, str | None]:
+        """Файл -> контент для модели или (None, сообщение об ошибке)."""
+        # Изображения — мультимодальный OpenAI-формат (модель их видит)
+        if mime.startswith("image/"):
+            b64 = base64.b64encode(data).decode("ascii")
+            prompt = caption.strip() or "Опиши, что изображено на картинке."
+            return (
+                [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    },
+                ],
+                None,
+            )
+
+        # PDF и DOCX — извлекаем текст библиотеками
+        lower = name.lower()
+        if mime == "application/pdf" or lower.endswith(".pdf"):
+            text = _extract_pdf_text(data)
+            if text is None:
+                return (
+                    None,
+                    f"⚠️ Не удалось прочитать PDF «{name}». "
+                    "Возможно, файл повреждён или защищён паролем.",
+                )
+        elif (
+            "officedocument.wordprocessingml" in mime
+            or "msword" in mime
+            or lower.endswith(".docx")
+        ):
+            if lower.endswith(".doc"):
+                return (
+                    None,
+                    f"⚠️ Формат «.doc» (старый Word) не поддерживается. "
+                    "Пересохраните файл как .docx или PDF.",
+                )
+            text = _extract_docx_text(data)
+            if text is None:
+                return (
+                    None,
+                    f"⚠️ Не удалось прочитать Word-документ «{name}».",
+                )
+        else:
+            # Остальное — пробуем прочитать как текст
+            text = _decode_text(data)
+            if text is None:
+                return (
+                    None,
+                    f"⚠️ Файл «{name}» — бинарный формат или не текст. "
+                    "Понимаю текстовые файлы, PDF, DOCX и изображения.",
+                )
+
+        if not (text or "").strip():
+            return (
+                None,
+                f"⚠️ В файле «{name}» не найдено текстового содержимого "
+                "(например, PDF — отсканированный, без текстового слоя).",
+            )
+
+        max_chars = config.max_file_text_chars
+        note = ""
+        if len(text) > max_chars:
+            note = (
+                f"\n[обрезано: файл содержит {len(text)} символов, "
+                f"переданы первые {max_chars}]"
+            )
+            text = text[:max_chars]
+
+        prompt = caption.strip() or "Прочитай файл и выполни запрос по его содержимому."
+        content = f"{prompt}\n\n📄 Файл «{name}»:\n{text}{note}"
+        return content, None
+
+    async def _run_dialog(message: Message, content: Any) -> None:
+        """Общий пайплайн: отмена прошлой генерации, lock, стриминг."""
+        chat_id = message.chat.id
+        session = await sessions.get(chat_id)
+
+        # Отменяем предыдущую генерацию этого чата (если есть)
+        old_task = active_generations.get(chat_id)
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+            # Ждём, пока старый хендлер освободит lock
+            for _ in range(100):
+                if not session.lock.locked():
+                    break
+                await asyncio.sleep(0.05)
+        if session.lock.locked():
+            await message.answer("⏳ Предыдущий запрос ещё обрабатывается, подождите.")
+            return
+
+        async with session.lock:
+            task = asyncio.current_task()
+            assert task is not None
+            active_generations[chat_id] = task
+            try:
+                await _stream_answer(message, session, client, content)
+            except asyncio.CancelledError:
+                logger.info("Generation cancelled for chat %s", chat_id)
+                return
+            finally:
+                if active_generations.get(chat_id) is task:
+                    del active_generations[chat_id]
+
+    async def _stream_answer(
+        message: Message, session, client: StrataClient, content: Any
+    ) -> None:
+        chat_id = message.chat.id
+        placeholder = None
+        try:
+            try:
+                placeholder = await message.answer("🤔 Генерирую ответ…")
+            except Exception:
+                logger.exception("Failed to send placeholder")
+
+            await sessions.add_message(chat_id, "user", content)
+
+            accumulated = ""
+            last_edit = time.monotonic()
+            try:
+                async for delta in client.chat_stream(list(session.history)):
+                    accumulated += delta
+                    now = time.monotonic()
+                    if (
+                        placeholder is not None
+                        and accumulated.strip()
+                        and now - last_edit >= config.stream_update_interval
+                    ):
+                        last_edit = now
+                        try:
+                            await placeholder.edit_text(
+                                accumulated[:4096], parse_mode=None
+                            )
+                        except Exception:
+                            pass  # не критично: пропустим обновление
+            except asyncio.CancelledError:
+                # Генерацию прервали — убираем заглушку
+                if placeholder is not None:
+                    try:
+                        await placeholder.delete()
+                    except Exception:
+                        pass
+                raise
+
+            answer = accumulated.strip()
+            if not answer:
+                raise StrataError("Модель вернула пустой ответ")
+            await sessions.add_message(chat_id, "assistant", answer)
+        except StrataUnavailable:
+            logger.warning("Strata unavailable for chat %s", chat_id)
+            await _safe_answer(message, placeholder, "🔌 Модель Strata сейчас недоступна.")
+            return
+        except StrataError as exc:
+            await _safe_answer(message, placeholder, f"⚠️ {exc}")
+            return
+        except Exception:
+            logger.exception("Unexpected error in _stream_answer")
+            await _safe_answer(message, placeholder, "😔 Произошла внутренняя ошибка, смотрите логи.")
+            return
+
+        # Финальный ответ.
+        # 1) Rich Messages (markdown модели уходит как есть — таблицы и т.п.)
+        # 2) fallback: Telegram HTML, потом plain text.
+        chunks = split_text(answer, 4096)
+
+        # 1) Пробуем Rich Messages для всех кусков (all-or-nothing на ответ;
+        # при частичном успехе остаток уходит обычным путём).
+        rich_done = 0
+        if config.use_rich_messages:
+            for i, chunk in enumerate(chunks):
+                if not await _send_rich(message, chunk):
+                    break
+                rich_done = i + 1
+
+        # 2) Остаток (или всё, если rich не сработал) — HTML с fallback.
+        # Первый кусок может редактировать заглушку.
+        placeholder_free = True
+        for i in range(rich_done, len(chunks)):
+            chunk = chunks[i]
+            target = None
+            if placeholder is not None and placeholder_free:
+                target = placeholder
+                placeholder_free = False
+            if target is not None:
+                html_chunk = to_telegram_html(chunk)
+                if await _edit_with_fallback(target, chunk, html_chunk):
+                    continue
+                logger.warning("Placeholder edit failed, sending new message")
+            html_chunk = to_telegram_html(chunk)
+            if not await _send_with_fallback(message, chunk, html_chunk):
+                try:
+                    await message.answer("⚠️ Не удалось отправить полный ответ.")
+                except Exception:
+                    pass
+                break
+
+    async def _send_rich(message: Message, markdown: str) -> bool:
+        """Отправить кусок ответа через Rich Messages. False — не вышло."""
+        try:
+            await message.bot(
+                SendRichMessage(
+                    chat_id=message.chat.id,
+                    rich_message=InputRichMessage(markdown=markdown),
+                )
+            )
+            return True
+        except TelegramAPIError as exc:
+            logger.info("Rich message failed, falling back: %s", exc)
+            return False
+        except Exception:
+            logger.exception("Unexpected rich message error")
+            return False
+
+    async def _edit_with_fallback(target, plain: str, html_text: str) -> bool:
+        """Редактировать сообщение: сначала HTML, при ошибке парсинга — plain."""
+        try:
+            await target.edit_text(html_text, parse_mode="HTML")
+            return True
+        except TelegramBadRequest:
+            try:
+                await target.edit_text(plain, parse_mode=None)
+                return True
+            except Exception:
+                return False
+        except Exception:
+            logger.exception("Edit failed")
+            return False
+
+    async def _send_with_fallback(message: Message, plain: str, html_text: str) -> bool:
+        """Отправить сообщение: сначала HTML, при ошибке парсинга — plain."""
+        try:
+            await message.answer(html_text, parse_mode="HTML")
+            return True
+        except TelegramBadRequest:
+            try:
+                await message.answer(plain, parse_mode=None)
+                return True
+            except Exception:
+                logger.exception("Fallback send failed")
+                return False
+        except Exception:
+            logger.exception("Send failed")
+            return False
+
+    async def _safe_answer(
+        message: Message, placeholder, text: str
+    ) -> None:
+        """Заменить заглушку текстом ошибки (или отправить новым сообщением)."""
+        if placeholder is not None:
+            try:
+                await placeholder.edit_text(text, parse_mode=None)
+                return
+            except Exception:
+                pass
+        try:
+            await message.answer(text)
+        except Exception:
+            logger.exception("Failed to send error message")
+
+    return router
