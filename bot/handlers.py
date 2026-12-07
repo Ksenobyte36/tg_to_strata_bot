@@ -23,6 +23,17 @@ from .strata_client import StrataClient, StrataError, StrataUnavailable
 logger = logging.getLogger(__name__)
 
 
+def _display_name(user) -> str | None:
+    """Отображаемое имя из профиля Telegram: full name или username."""
+    name = getattr(user, "full_name", None)
+    if name and name.strip():
+        return name.strip()
+    username = getattr(user, "username", None)
+    if username:
+        return f"@{username}"
+    return None
+
+
 def split_text(text: str, limit: int) -> list[str]:
     """Разбить текст на куски <= limit символов, по границам абзацев/строк."""
     if len(text) <= limit:
@@ -92,6 +103,45 @@ def _extract_docx_text(data: bytes) -> str | None:
             if any(cells):
                 parts.append(" | ".join(cells))
     return "\n".join(parts)
+
+
+def _extract_xlsx_text(data: bytes) -> str | None:
+    """Текст из XLSX/XLSM (openpyxl): по листам, строки через " | ".
+    None — если файл не читается."""
+    import io
+
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        logger.error("openpyxl не установлен")
+        return None
+
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception:
+        logger.exception("XLSX extraction failed")
+        return None
+
+    parts: list[str] = []
+    try:
+        for sheet in wb.worksheets:
+            lines: list[str] = []
+            try:
+                for row in sheet.iter_rows(values_only=True):
+                    cells = ["" if c is None else str(c) for c in row]
+                    while cells and not cells[-1].strip():
+                        cells.pop()
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+            except Exception:
+                # один сломанный лист не топит весь файл
+                logger.exception("Sheet %r failed, skipping", sheet.title)
+                continue
+            if lines:
+                parts.append(f"Лист «{sheet.title}»:\n" + "\n".join(lines))
+    finally:
+        wb.close()
+    return "\n\n".join(parts)
 
 
 async def _download_with_retry(bot, file_id: str, attempts: int = 2) -> bytes | None:
@@ -225,6 +275,9 @@ def create_router(
                 getattr(message.from_user, "id", "?"),
             )
             return
+        # Авто-захват имени и тега из профиля Telegram (только для разрешённых)
+        access.update_profile(message.from_user.id, _display_name(message.from_user))
+        access.update_tag(message.from_user.id, message.from_user.username)
         return await handler(message, data)
 
     @router.message(CommandStart())
@@ -253,6 +306,7 @@ def create_router(
             "Можно прикрепить файл:\n"
             "• текст (.txt, .md, .csv, код…) — сделаю то, что попросишь\n"
             "• PDF и DOCX — прочитаю содержимое\n"
+            "• Excel (.xlsx, .xlsm) — прочитаю листы и ячейки\n"
             "• изображение — распознаю и опишу\n"
             "Файл можно прислать с подписью — это будет твой запрос.\n\n"
             "В группах я отвечаю только на явный вызов: "
@@ -263,7 +317,10 @@ def create_router(
             "/id — ваш id\n"
             "/add_user &lt;id&gt; — дать доступ (только админ)\n"
             "/rem_user &lt;id&gt; — забрать доступ (только админ)\n"
-            "/users — список доступов (только админ)\n\n"
+            "/users — список доступов (только админ)\n"
+            "/name &lt;id&gt; &lt;имя&gt; — задать имя (только админ)\n"
+            "/updateTags — обновить теги @username у всех (только админ)\n\n"
+            "Модель знает ваши имена — я передаю ей, с кем вы говорите.\n\n"
             "Новое сообщение во время генерации отменяет предыдущий ответ."
         )
 
@@ -323,6 +380,56 @@ def create_router(
         if not access.is_admin(message.from_user.id):
             return
         await message.answer(access.describe())
+
+    @router.message(Command("updateTags", ignore_case=True))
+    async def cmd_update_tags(message: Message) -> None:
+        """/updateTags — обновить теги @username у всех пользователей из
+        списков доступа (бот дёргает get_chat по каждому id).
+
+        Сработает для тех, кто когда-либо писал боту; у остальных вернётся
+        статус «недоступен».
+        """
+        assert message.from_user is not None
+        if not access.is_admin(message.from_user.id):
+            return
+        ids = sorted(access.admins | access.users)
+        if not ids:
+            await message.answer("Списки доступа пусты — обновлять нечего.")
+            return
+        results: list[str] = []
+        for uid in ids:
+            try:
+                chat = await message.bot.get_chat(uid)
+            except TelegramAPIError:
+                results.append(
+                    f"{uid}: ❌ недоступен (пусть напишет боту /start)"
+                )
+                continue
+            if chat.username:
+                changed = access.update_tag(uid, chat.username)
+                results.append(
+                    f"{uid}: @{chat.username}"
+                    + (" — обновлено" if changed else " — без изменений")
+                )
+            else:
+                results.append(f"{uid}: ⚠️ у пользователя нет username")
+        await message.answer(
+            "Теги пользователей:\n" + "\n".join(results)
+        )
+
+    @router.message(Command("name"))
+    async def cmd_name(message: Message, command: CommandObject) -> None:
+        assert message.from_user is not None
+        if not access.is_admin(message.from_user.id):
+            return
+        args = (command.args or "").strip()
+        head, _, rest = args.partition(" ")
+        try:
+            user_id = int(head)
+        except ValueError:
+            await message.answer("Использование: /name &lt;id&gt; &lt;имя&gt;")
+            return
+        await message.answer(access.set_name(user_id, rest))
 
     # --- диалог с моделью ------------------------------------------------------
 
@@ -385,7 +492,7 @@ def create_router(
             return
         await message.answer(
             "Этот тип сообщений я пока не понимаю. "
-            "Пришлите текст или файл (документ / изображение)."
+            "Пришлите текст или файл (документ / таблица / изображение)."
         )
 
     def _file_info(
@@ -458,6 +565,24 @@ def create_router(
                     None,
                     f"⚠️ Не удалось прочитать Word-документ «{name}».",
                 )
+        elif (
+            "spreadsheetml" in mime
+            or "ms-excel" in mime
+            or lower.endswith((".xlsx", ".xlsm", ".xls"))
+        ):
+            if lower.endswith(".xls"):
+                return (
+                    None,
+                    f"⚠️ Формат «.xls» (старый Excel) не поддерживается. "
+                    "Пересохраните файл как .xlsx или CSV.",
+                )
+            text = _extract_xlsx_text(data)
+            if text is None:
+                return (
+                    None,
+                    f"⚠️ Не удалось прочитать Excel-файл «{name}». "
+                    "Возможно, файл повреждён или защищён паролем.",
+                )
         else:
             # Остальное — пробуем прочитать как текст
             text = _decode_text(data)
@@ -465,7 +590,7 @@ def create_router(
                 return (
                     None,
                     f"⚠️ Файл «{name}» — бинарный формат или не текст. "
-                    "Понимаю текстовые файлы, PDF, DOCX и изображения.",
+                    "Понимаю текстовые файлы, PDF, DOCX, XLSX и изображения.",
                 )
 
         if not (text or "").strip():
@@ -519,6 +644,53 @@ def create_router(
                 if active_generations.get(chat_id) is task:
                     del active_generations[chat_id]
 
+    def _identity_system_message(message: Message) -> dict[str, str] | None:
+        """Системное сообщение: реестр участников (id → имя, роль) и кто
+        именно отправил текущее сообщение. None — если отправитель неизвестен.
+
+        Реестр нужен, чтобы модель могла сопоставлять имена из файлов/документов
+        с участниками чата (актуально для групп с общей памятью).
+        """
+        user = message.from_user
+        if user is None:
+            return None
+
+        roster: list[str] = []
+        for uid in sorted(access.admins | access.users):
+            name = access.get_name(uid)
+            tag = access.get_tag(uid)
+            if name and tag:
+                label = f"{name} (@{tag})"
+            elif name:
+                label = name
+            elif tag:
+                label = f"@{tag}"
+            else:
+                label = "имя неизвестно"
+            role = "админ" if uid in access.admins else "пользователь"
+            roster.append(f"{uid}: {label} ({role})")
+
+        sender_name = access.get_name(user.id) or _display_name(user)
+        sender_role = "админ" if access.is_admin(user.id) else "пользователь"
+        sender_line = (
+            f"{sender_name} (id {user.id}, {sender_role})"
+            if sender_name
+            else f"id {user.id}, {sender_role} (имя неизвестно)"
+        )
+
+        parts = []
+        if roster:
+            parts.append(
+                "Участники с доступом к боту (Telegram id: имя, роль):\n"
+                + "\n".join(roster)
+                + "\nСопоставляй имена из документов и переписки с этим списком."
+            )
+        parts.append(
+            f"Отправитель текущего сообщения: {sender_line}. "
+            "Обращайся к нему по имени, когда уместно."
+        )
+        return {"role": "system", "content": "\n".join(parts)}
+
     async def _stream_answer(
         message: Message, session, client: StrataClient, content: Any
     ) -> None:
@@ -532,10 +704,17 @@ def create_router(
 
             await sessions.add_message(chat_id, "user", content)
 
+            # Системная подсказка о собеседнике не сохраняется в историю —
+            # она вычисляется заново для каждого запроса (актуально для групп).
+            request_messages = list(session.history)
+            identity = _identity_system_message(message)
+            if identity is not None:
+                request_messages.insert(0, identity)
+
             accumulated = ""
             last_edit = time.monotonic()
             try:
-                async for delta in client.chat_stream(list(session.history)):
+                async for delta in client.chat_stream(request_messages):
                     accumulated += delta
                     now = time.monotonic()
                     if (
