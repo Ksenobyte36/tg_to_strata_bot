@@ -38,6 +38,68 @@ def _display_name(user) -> str | None:
     return None
 
 
+def _forward_note(message: Message) -> str | None:
+    """Пометка о пересылке: автор оригинала и его дата.
+
+    None, если сообщение не переслано. Используется, чтобы модель знала,
+    что текст пришёл не от собеседника, а из другого чата/от другого лица.
+    """
+    from aiogram.types import (
+        MessageOriginChannel,
+        MessageOriginChat,
+        MessageOriginHiddenUser,
+        MessageOriginUser,
+    )
+
+    origin = message.forward_origin
+    if origin is None:
+        return None
+
+    sender: str | None = None
+    # author_signature есть только у пересылок от имени чата/канала
+    signature: str | None = getattr(origin, "author_signature", None)
+    if isinstance(origin, MessageOriginUser) and origin.sender_user is not None:
+        sender = _display_name(origin.sender_user)
+    elif isinstance(origin, MessageOriginHiddenUser):
+        sender = origin.sender_user_name
+    elif isinstance(origin, MessageOriginChat) and origin.sender_chat is not None:
+        chat = origin.sender_chat
+        sender = chat.title or (f"@{chat.username}" if chat.username else None)
+    elif isinstance(origin, MessageOriginChannel):
+        chat = origin.chat
+        sender = (
+            chat.title
+            if chat is not None and chat.title
+            else (f"@{chat.username}" if chat is not None and chat.username else None)
+        ) or origin.author_signature
+
+    date = getattr(origin, "date", None)
+    date_str = date.strftime("%Y-%m-%d %H:%M") if date else ""
+    sig = f", подпись: «{signature.strip()}»" if signature and signature.strip() else ""
+
+    if sender and date_str:
+        return f"(Сообщение переслано от: {sender}, исходное от {date_str} UTC{sig}.)"
+    if sender:
+        return f"(Сообщение переслано от: {sender}{sig}.)"
+    if date_str:
+        return f"(Пересланное сообщение, исходное от {date_str} UTC{sig}.)"
+    if sig:
+        return f"(Пересланное сообщение{sig}.)"
+    return "(Пересланное сообщение.)"
+
+
+def _prepend_forward_note(content: Any, note: str | None) -> Any:
+    """Добавить пометку о пересылке к контенту запроса модели.
+
+    content может быть строкой или list блоков OpenAI-формата (изображения).
+    """
+    if not note:
+        return content
+    if isinstance(content, list):
+        return [{"type": "text", "text": note}, *content]
+    return f"{note}\n\n{content}"
+
+
 def split_text(text: str, limit: int) -> list[str]:
     """Разбить текст на куски <= limit символов, по границам абзацев/строк."""
     if len(text) <= limit:
@@ -803,6 +865,8 @@ def create_router(
         """
         chat_id = message.chat.id
         session = await sessions.get(chat_id)
+        # Пересылки: модель должна знать, что текст пришёл не от собеседника
+        content = _prepend_forward_note(content, _forward_note(message))
 
         # Отменяем предыдущую генерацию этого чата (если есть)
         old_task = active_generations.get(chat_id)
@@ -1018,6 +1082,7 @@ def create_router(
             await _safe_answer(message, placeholder, "🔌 Модель Strata сейчас недоступна.")
             return
         except StrataError as exc:
+            # Заглушку не удаляем — в ней покажем текст ошибки
             await _safe_answer(message, placeholder, f"⚠️ {exc}")
             return
         except Exception:
@@ -1035,15 +1100,17 @@ def create_router(
             leftover += f"\n\n```file:{name}\n{content}\n```"
         answer_text = (answer + leftover).strip()
 
+        # Стриминг завершён — убираем сообщение со стримом,
+        # в чате остаётся только готовый ответ
+        if placeholder is not None:
+            try:
+                await placeholder.delete()
+            except Exception:
+                pass
+            placeholder = None
+
         if not answer_text:
-            # Только файлы — заглушку заменяем коротким подтверждением
-            if placeholder is not None:
-                try:
-                    await placeholder.edit_text(
-                        "✅ Файл отправлен выше.", parse_mode=None
-                    )
-                except Exception:
-                    pass
+            # Только файлы — документов достаточно, текстового ответа нет
             return
 
         # Финальный ответ.
@@ -1061,19 +1128,8 @@ def create_router(
                 rich_done = i + 1
 
         # 2) Остаток (или всё, если rich не сработал) — HTML с fallback.
-        # Первый кусок может редактировать заглушку.
-        placeholder_free = True
         for i in range(rich_done, len(chunks)):
             chunk = chunks[i]
-            target = None
-            if placeholder is not None and placeholder_free:
-                target = placeholder
-                placeholder_free = False
-            if target is not None:
-                html_chunk = to_telegram_html(chunk)
-                if await _edit_with_fallback(target, chunk, html_chunk):
-                    continue
-                logger.warning("Placeholder edit failed, sending new message")
             html_chunk = to_telegram_html(chunk)
             if not await _send_with_fallback(message, chunk, html_chunk):
                 try:
@@ -1120,21 +1176,6 @@ def create_router(
             return False
         except Exception:
             logger.exception("Unexpected rich message error")
-            return False
-
-    async def _edit_with_fallback(target, plain: str, html_text: str) -> bool:
-        """Редактировать сообщение: сначала HTML, при ошибке парсинга — plain."""
-        try:
-            await target.edit_text(html_text, parse_mode="HTML")
-            return True
-        except TelegramBadRequest:
-            try:
-                await target.edit_text(plain, parse_mode=None)
-                return True
-            except Exception:
-                return False
-        except Exception:
-            logger.exception("Edit failed")
             return False
 
     async def _send_with_fallback(message: Message, plain: str, html_text: str) -> bool:
