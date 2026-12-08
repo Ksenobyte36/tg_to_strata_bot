@@ -22,6 +22,7 @@ class Config:
     max_file_size_mb: int = 20  # жёсткий лимит Telegram Bot API на скачивание
     max_file_text_chars: int = 150_000  # сколько текста файла отправлять модели
     max_message_age_seconds: int = 300  # игнорировать сообщения старше (сек)
+    max_context_tokens: int = 131_072  # контекстное окно модели (tokens)
 
 
 def load_config() -> Config:
@@ -64,4 +65,5 @@ def load_config() -> Config:
         max_file_size_mb=int(os.getenv("MAX_FILE_SIZE_MB", "20")),
         max_file_text_chars=int(os.getenv("MAX_FILE_TEXT_CHARS", "150000")),
         max_message_age_seconds=int(os.getenv("MAX_MESSAGE_AGE_SECONDS", "300")),
+        max_context_tokens=int(os.getenv("MAX_CONTEXT_TOKENS", "131072")),
     )

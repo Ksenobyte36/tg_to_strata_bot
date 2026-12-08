@@ -143,6 +143,63 @@ MAX_READ_BLOCK_LINES = 300  # максимум строк за один блок
 MAX_READ_BLOCKS_PER_TURN = 3  # максимум блоков read в одном ответе модели
 MAX_FILE_READ_ITERATIONS = 10  # максимум раундов «запрос чтения → выдача строк"
 
+# Бюджет контекстного окна: Strata НЕ обрезает запросы сама (requests are
+# never truncated) — при переполнении возвращает 400. Поэтому перед каждым
+# запросом бот сам оценивает токены и выбрасывает старые сообщения истории.
+_CONTEXT_RESERVE_TOKENS = 8192  # запас на ответ модели
+_IMAGE_TOKEN_ESTIMATE = 1024  # грубая цена одного изображения (визуальный энкодер)
+_MESSAGE_OVERHEAD_TOKENS = 8  # накладные расходы сообщения (роль, обрамление)
+
+
+def estimate_message_tokens(message: dict[str, Any]) -> int:
+    """Грубая оценка стоимости сообщения в токенах.
+
+    Токенизатор модели неизвестен, поэтому оценка намеренно пессимистична:
+    ~2 символа на токен (кириллица у Qwen ≈ 2–3 chars/token, английский —
+    больше, т.е. в худшем случае реальное значение будет меньше оценки).
+    Изображения считаются по фиксированной ставке (base64 не декодируется).
+    """
+    content = message.get("content")
+    if isinstance(content, list):
+        total = 0
+        for block in content:
+            if not isinstance(block, dict):
+                total += len(str(block)) // 2
+            elif block.get("type") == "image_url":
+                total += _IMAGE_TOKEN_ESTIMATE
+            else:
+                total += len(str(block.get("text", ""))) // 2
+        return total + _MESSAGE_OVERHEAD_TOKENS
+    return len(str(content or "")) // 2 + _MESSAGE_OVERHEAD_TOKENS
+
+
+def trim_history_to_budget(
+    history: list[dict[str, Any]], budget: int
+) -> list[dict[str, Any]]:
+    """Выбросить старые сообщения, пока оценка не влезет в бюджет токенов.
+
+    Последнее сообщение (текущий запрос) сохраняется всегда; начало истории
+    после обрезки — сообщение user (валидность запроса к модели).
+    """
+    if budget <= 0:
+        return history[-1:] if history else history
+    total = sum(estimate_message_tokens(m) for m in history)
+    if total <= budget:
+        return history
+    trimmed = list(history)
+    while len(trimmed) > 1 and total > budget:
+        total -= estimate_message_tokens(trimmed.pop(0))
+    # после обрезки начало может остаться не-user — убираем и это
+    while len(trimmed) > 1 and trimmed[0].get("role") != "user":
+        total -= estimate_message_tokens(trimmed.pop(0))
+    if len(trimmed) == 1 and estimate_message_tokens(trimmed[0]) > budget:
+        logger.warning(
+            "Single message (~%d tokens est.) exceeds context budget %s "
+            "— отправляем как есть, модель может ответить ошибкой",
+            estimate_message_tokens(trimmed[0]), budget,
+        )
+    return trimmed
+
 
 def extract_read_blocks(text: str) -> list[tuple[int, int | None]]:
     """Запрошенные блоки ```read:start-end``` из ответа модели."""
@@ -977,13 +1034,27 @@ def create_router(
             while True:
                 # Системная подсказка о собеседнике не сохраняется в историю —
                 # она вычисляется заново для каждого запроса (актуально для групп).
-                request_messages = list(session.history)
+                system_messages: list[dict[str, str]] = [
+                    {"role": "system", "content": _FILE_PROTOCOL_NOTE}
+                ]
                 identity = _identity_system_message(message)
                 if identity is not None:
-                    request_messages.insert(0, identity)
-                request_messages.insert(
-                    0, {"role": "system", "content": _FILE_PROTOCOL_NOTE}
+                    system_messages.append(identity)
+                # Бюджет истории = контекстное окно минус запас на ответ и
+                # системные сообщения. Старые сообщения выбрасываются, чтобы
+                # запрос гарантированно влез в окно (Strata не обрезает сама).
+                fixed_tokens = sum(
+                    estimate_message_tokens(m) for m in system_messages
                 )
+                budget = (
+                    config.max_context_tokens
+                    - _CONTEXT_RESERVE_TOKENS
+                    - fixed_tokens
+                )
+                request_messages = [
+                    *system_messages,
+                    *trim_history_to_budget(session.history, budget),
+                ]
 
                 accumulated = ""
                 last_edit = time.monotonic()
