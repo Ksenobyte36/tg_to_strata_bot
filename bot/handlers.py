@@ -6,7 +6,10 @@ import base64
 import logging
 import os
 import re
+import tempfile
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 from aiogram import F, Router
@@ -62,6 +65,109 @@ _FILE_BLOCK_RE = re.compile(
 # При стриминге открывающую строку показываем как «📎 имя» —
 # сырые ``` не мелькают в заглушке
 _STREAM_FILE_OPEN_RE = re.compile(r"```file:([^\s`\n]+)[ \t]*\n")
+
+# Блок запроса чтения файла: ```read:100-300``` (end может быть опущен,
+# закрывающие ``` могут не быть, если ответ оборвался на стриминге)
+_READ_BLOCK_RE = re.compile(
+    r"```read:[ \t]*(\d+)(?:[ \t]*-[ \t]*(\d+))?[ \t]*\n?[ \t]*(?:```|\Z)"
+)
+# При стриминге запрос чтения показываем как «📖 read:100-300»
+_STREAM_READ_OPEN_RE = re.compile(
+    r"```read:[ \t]*(\d+(?:[ \t]*-[ \t]*\d+)?)[ \t]*\n"
+)
+
+# Лимиты агентского цикла чтения больших файлов
+MAX_READ_BLOCK_LINES = 300  # максимум строк за один блок read
+MAX_READ_BLOCKS_PER_TURN = 3  # максимум блоков read в одном ответе модели
+MAX_FILE_READ_ITERATIONS = 10  # максимум раундов «запрос чтения → выдача строк"
+
+
+def extract_read_blocks(text: str) -> list[tuple[int, int | None]]:
+    """Запрошенные блоки ```read:start-end``` из ответа модели."""
+    return [
+        (int(m.group(1)), int(m.group(2)) if m.group(2) else None)
+        for m in _READ_BLOCK_RE.finditer(text)
+    ]
+
+
+def _read_file_lines(path: str, start: int, end: int | None) -> str:
+    """Кусок временного файла с полным текстом: строки start-end с номерами.
+
+    Жёстко ограничивает размер блока MAX_READ_BLOCK_LINES строками.
+    """
+    if start < 1:
+        start = 1
+    if end is None or end < start:
+        end = start + MAX_READ_BLOCK_LINES - 1
+    end = min(end, start + MAX_READ_BLOCK_LINES - 1)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        logger.exception("Failed to read temp file %s", path)
+        return f"[строки {start}-{end}: не удалось прочитать файл]"
+    total = len(lines)
+    if start > total:
+        return (
+            f"[запрошены строки {start}-{end}, но во временном файле "
+            f"всего {total} строк — читать нечего]"
+        )
+    end = min(end, total)
+    body = "".join(f"{i}: {lines[i - 1]}" for i in range(start, end + 1))
+    result = f"Строки {start}-{end} (всего в файле {total}):\n{body}"
+    if end < total:
+        result += f"\n[продолжение: строки {end + 1}-{total}]"
+    return result
+
+
+def _save_text_for_reads(text: str) -> str:
+    """Сохранить полный текст файла во временный файл; вернуть путь."""
+    d = Path(tempfile.gettempdir()) / "tg_to_strata_files"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"{uuid.uuid4().hex}.txt"
+    path.write_text(text, encoding="utf-8")
+    logger.info("Saved full file text for chunked reads: %s", path)
+    return str(path)
+
+
+def _build_line_map(text: str) -> str:
+    """Структура извлечённого xlsx-текста: диапазоны строк по листам.
+
+    Пустая строка, если листы не определяются (обычный текст).
+    """
+    lines = text.split("\n")
+    sections: list[tuple[str, int, int]] = []
+    cur_title: str | None = None
+    cur_start = 0
+    for i, ln in enumerate(lines, 1):
+        if ln.startswith("Лист «"):
+            if cur_title is not None:
+                sections.append((cur_title, cur_start, i - 1))
+            cur_title, cur_start = ln, i
+    if cur_title is not None:
+        sections.append((cur_title, cur_start, len(lines)))
+    if not sections:
+        return ""
+    out = ["Структура файла (диапазоны строк по листам):"]
+    for title, s, e in sections:
+        out.append(f"  {title} — строки {s}-{e}")
+    return "\n".join(out) + "\n"
+
+
+# Инструкция модели: как запрашивать куски большого файла
+_READ_PROTOCOL_NOTE = (
+    "⚠️ Файл большой: {total_chars} символов / {total_lines} строк. "
+    "В это сообщение включено только начало (первые {shown} символов).\n"
+    "Полный текст сохранён во временном файле: {path}\n"
+    "{map}\n"
+    "Чтобы прочитать нужные строки, отправь блок строго такого вида:\n"
+    "```read:100-300\n"
+    "```\n"
+    "где 100-300 — диапазон строк файла (нумерация с 1). За один блок — "
+    "не более 300 строк, не более 3 блоков в одном ответе. Бот пришлёт "
+    "запрошенные строки следующим сообщением.\n"
+    "Когда данных для ответа хватит — ответь пользователю БЕЗ блоков read."
+)
 
 
 def extract_file_blocks(text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -167,7 +273,15 @@ def _extract_xlsx_text(data: bytes) -> str | None:
             lines: list[str] = []
             try:
                 for row in sheet.iter_rows(values_only=True):
-                    cells = ["" if c is None else str(c) for c in row]
+                    # Переводы строк внутри ячеек заменяем пробелами:
+                    # иначе одна логическая строка таблицы «расползается»
+                    # на несколько физических строк и модель видит битую/обрезанную
+                    # таблицу вместо цельных данных.
+                    cells = [
+                        "" if c is None
+                        else re.sub(r"\s*\n\s*", " ", str(c))
+                        for c in row
+                    ]
                     while cells and not cells[-1].strip():
                         cells.pop()
                     if any(cells):
@@ -523,11 +637,11 @@ def create_router(
             )
             return
 
-        content, error = _build_file_content(data, mime, name, caption)
+        content, error, file_path = _build_file_content(data, mime, name, caption)
         if error is not None:
             await message.answer(error)
             return
-        await _run_dialog(message, content)
+        await _run_dialog(message, content, file_path=file_path)
 
     @router.message()
     async def handle_unsupported(message: Message) -> None:
@@ -564,8 +678,13 @@ def create_router(
 
     def _build_file_content(
         data: bytes, mime: str, name: str, caption: str
-    ) -> tuple[Any, str | None]:
-        """Файл -> контент для модели или (None, сообщение об ошибке)."""
+    ) -> tuple[Any, str | None, str | None]:
+        """Файл -> (контент для модели, ошибка | None, путь к временному
+        файлу с полным текстом | None).
+
+        Путь заполняется, когда текст файла больше лимита: полный текст
+        сохраняется на диск, а модели даётся протокол чтения по частям.
+        """
         # Изображения — мультимодальный OpenAI-формат (модель их видит)
         if mime.startswith("image/"):
             b64 = base64.b64encode(data).decode("ascii")
@@ -579,6 +698,7 @@ def create_router(
                     },
                 ],
                 None,
+                None,
             )
 
         # PDF и DOCX — извлекаем текст библиотеками
@@ -590,6 +710,7 @@ def create_router(
                     None,
                     f"⚠️ Не удалось прочитать PDF «{name}». "
                     "Возможно, файл повреждён или защищён паролем.",
+                    None,
                 )
         elif (
             "officedocument.wordprocessingml" in mime
@@ -601,12 +722,14 @@ def create_router(
                     None,
                     f"⚠️ Формат «.doc» (старый Word) не поддерживается. "
                     "Пересохраните файл как .docx или PDF.",
+                    None,
                 )
             text = _extract_docx_text(data)
             if text is None:
                 return (
                     None,
                     f"⚠️ Не удалось прочитать Word-документ «{name}».",
+                    None,
                 )
         elif (
             "spreadsheetml" in mime
@@ -618,6 +741,7 @@ def create_router(
                     None,
                     f"⚠️ Формат «.xls» (старый Excel) не поддерживается. "
                     "Пересохраните файл как .xlsx или CSV.",
+                    None,
                 )
             text = _extract_xlsx_text(data)
             if text is None:
@@ -625,6 +749,7 @@ def create_router(
                     None,
                     f"⚠️ Не удалось прочитать Excel-файл «{name}». "
                     "Возможно, файл повреждён или защищён паролем.",
+                    None,
                 )
         else:
             # Остальное — пробуем прочитать как текст
@@ -634,6 +759,7 @@ def create_router(
                     None,
                     f"⚠️ Файл «{name}» — бинарный формат или не текст. "
                     "Понимаю текстовые файлы, PDF, DOCX, XLSX и изображения.",
+                    None,
                 )
 
         if not (text or "").strip():
@@ -641,23 +767,40 @@ def create_router(
                 None,
                 f"⚠️ В файле «{name}» не найдено текстового содержимого "
                 "(например, PDF — отсканированный, без текстового слоя).",
+                None,
             )
-
-        max_chars = config.max_file_text_chars
-        note = ""
-        if len(text) > max_chars:
-            note = (
-                f"\n[обрезано: файл содержит {len(text)} символов, "
-                f"переданы первые {max_chars}]"
-            )
-            text = text[:max_chars]
 
         prompt = caption.strip() or "Прочитай файл и выполни запрос по его содержимому."
-        content = f"{prompt}\n\n📄 Файл «{name}»:\n{text}{note}"
-        return content, None
+        max_chars = config.max_file_text_chars
+        if len(text) > max_chars:
+            # Большой файл: полный текст — на диск, модели — начало +
+            # протокол чтения по частям (```read:start-end```).
+            temp_path = _save_text_for_reads(text)
+            note = _READ_PROTOCOL_NOTE.format(
+                total_chars=len(text),
+                total_lines=text.count("\n") + 1,
+                shown=max_chars,
+                path=temp_path,
+                map=_build_line_map(text),
+            )
+            content = (
+                f"{prompt}\n\n📄 Файл «{name}»:\n\n{note}\n\n"
+                f"--- начало файла (первые {max_chars} символов из "
+                f"{len(text)}):\n{text[:max_chars]}"
+            )
+            return content, None, temp_path
 
-    async def _run_dialog(message: Message, content: Any) -> None:
-        """Общий пайплайн: отмена прошлой генерации, lock, стриминг."""
+        content = f"{prompt}\n\n📄 Файл «{name}»:\n{text}"
+        return content, None, None
+
+    async def _run_dialog(
+        message: Message, content: Any, file_path: str | None = None
+    ) -> None:
+        """Общий пайплайн: отмена прошлой генерации, lock, стриминг.
+
+        file_path — временный файл с полным текстом большого вложения;
+        удаляется после завершения диалогового хода.
+        """
         chat_id = message.chat.id
         session = await sessions.get(chat_id)
 
@@ -679,13 +822,20 @@ def create_router(
             assert task is not None
             active_generations[chat_id] = task
             try:
-                await _stream_answer(message, session, client, content)
+                await _stream_answer(
+                    message, session, client, content, file_path=file_path
+                )
             except asyncio.CancelledError:
                 logger.info("Generation cancelled for chat %s", chat_id)
                 return
             finally:
                 if active_generations.get(chat_id) is task:
                     del active_generations[chat_id]
+                if file_path:
+                    try:
+                        os.remove(file_path)
+                    except OSError:
+                        pass
 
     def _identity_system_message(message: Message) -> dict[str, str] | None:
         """Системное сообщение: реестр участников (id → имя, роль) и кто
@@ -735,8 +885,19 @@ def create_router(
         return {"role": "system", "content": "\n".join(parts)}
 
     async def _stream_answer(
-        message: Message, session, client: StrataClient, content: Any
+        message: Message,
+        session,
+        client: StrataClient,
+        content: Any,
+        file_path: str | None = None,
     ) -> None:
+        """Стриминг ответа модели.
+
+        Если задан file_path (большой файл сохранён на диск) — агентский
+        цикл чтения: блоки ```read:start-end``` в ответе модели
+        перехватываются, соответствующие строки читаются с диска и
+        досылаются следующим запросом (до MAX_FILE_READ_ITERATIONS раундов).
+        """
         chat_id = message.chat.id
         placeholder = None
         try:
@@ -747,53 +908,111 @@ def create_router(
 
             await sessions.add_message(chat_id, "user", content)
 
-            # Системная подсказка о собеседнике не сохраняется в историю —
-            # она вычисляется заново для каждого запроса (актуально для групп).
-            request_messages = list(session.history)
-            identity = _identity_system_message(message)
-            if identity is not None:
-                request_messages.insert(0, identity)
-            request_messages.insert(
-                0, {"role": "system", "content": _FILE_PROTOCOL_NOTE}
-            )
+            answer = ""
+            read_iteration = 0
+            while True:
+                # Системная подсказка о собеседнике не сохраняется в историю —
+                # она вычисляется заново для каждого запроса (актуально для групп).
+                request_messages = list(session.history)
+                identity = _identity_system_message(message)
+                if identity is not None:
+                    request_messages.insert(0, identity)
+                request_messages.insert(
+                    0, {"role": "system", "content": _FILE_PROTOCOL_NOTE}
+                )
 
-            accumulated = ""
-            last_edit = time.monotonic()
-            try:
-                async for delta in client.chat_stream(request_messages):
-                    accumulated += delta
-                    now = time.monotonic()
-                    if (
-                        placeholder is not None
-                        and accumulated.strip()
-                        and now - last_edit >= config.stream_update_interval
-                    ):
-                        last_edit = now
+                accumulated = ""
+                last_edit = time.monotonic()
+                try:
+                    async for delta in client.chat_stream(request_messages):
+                        accumulated += delta
+                        now = time.monotonic()
+                        if (
+                            placeholder is not None
+                            and accumulated.strip()
+                            and now - last_edit >= config.stream_update_interval
+                        ):
+                            last_edit = now
+                            try:
+                                preview = _STREAM_FILE_OPEN_RE.sub(
+                                    r"📎 \1\n", accumulated
+                                )
+                                preview = _STREAM_READ_OPEN_RE.sub(
+                                    r"📖 read:\1\n", preview
+                                )
+                                await placeholder.edit_text(
+                                    preview[:4096], parse_mode=None
+                                )
+                            except Exception:
+                                pass  # не критично: пропустим обновление
+                except asyncio.CancelledError:
+                    # Генерацию прервали — убираем заглушку
+                    if placeholder is not None:
                         try:
-                            preview = _STREAM_FILE_OPEN_RE.sub(
-                                r"📎 \1\n", accumulated
-                            )
-                            await placeholder.edit_text(
-                                preview[:4096], parse_mode=None
-                            )
+                            await placeholder.delete()
                         except Exception:
-                            pass  # не критично: пропустим обновление
-            except asyncio.CancelledError:
-                # Генерацию прервали — убираем заглушку
+                            pass
+                    raise
+
+                answer = accumulated.strip()
+                reads = extract_read_blocks(answer)
+                if (
+                    not reads
+                    or file_path is None
+                    or read_iteration >= MAX_FILE_READ_ITERATIONS
+                ):
+                    break
+
+                # Модель запросила куски большого файла — читаем с диска
+                # и подкармливаем следующим запросом.
+                read_iteration += 1
+                logger.info(
+                    "File read round %s/%s (chat %s): %s block(s)",
+                    read_iteration, MAX_FILE_READ_ITERATIONS, chat_id, len(reads),
+                )
+                await sessions.add_message(chat_id, "assistant", answer)
+                parts = [
+                    _read_file_lines(file_path, start, end)
+                    for start, end in reads[:MAX_READ_BLOCKS_PER_TURN]
+                ]
+                if len(reads) > MAX_READ_BLOCKS_PER_TURN:
+                    parts.append(
+                        f"[проигнорировано блоков read: {len(reads)} "
+                        f"> лимита {MAX_READ_BLOCKS_PER_TURN} за один ответ]"
+                    )
+                await sessions.add_message(
+                    chat_id,
+                    "user",
+                    "Результат чтения файла (строки с номерами):\n"
+                    + "\n\n".join(parts),
+                )
                 if placeholder is not None:
                     try:
-                        await placeholder.delete()
+                        await placeholder.edit_text(
+                            f"📖 Читаю файл… "
+                            f"(итерация {read_iteration}/{MAX_FILE_READ_ITERATIONS})",
+                            parse_mode=None,
+                        )
                     except Exception:
                         pass
-                raise
 
-            answer = accumulated.strip()
+            if (
+                read_iteration >= MAX_FILE_READ_ITERATIONS
+                and _READ_BLOCK_RE.search(answer)
+            ):
+                # Лимит итераций исчерпан — оставшиеся блоки read не
+                # выполняем, заменяем пояснением для пользователя.
+                answer = _READ_BLOCK_RE.sub(
+                    "[чтение файла остановлено: достигнут лимит итераций]",
+                    answer,
+                )
+
             answer, _file_blocks = extract_file_blocks(answer)
             if not answer and not _file_blocks:
                 raise StrataError("Модель вернула пустой ответ")
             # В историю — полный ответ (включая блоки файлов):
             # в следующем запросе модель видит, что именно она сгенерировала.
-            await sessions.add_message(chat_id, "assistant", accumulated.strip())
+            await sessions.add_message(chat_id, "assistant", answer)
         except StrataUnavailable:
             logger.warning("Strata unavailable for chat %s", chat_id)
             await _safe_answer(message, placeholder, "🔌 Модель Strata сейчас недоступна.")
